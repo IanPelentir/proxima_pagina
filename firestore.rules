@@ -1,0 +1,157 @@
+rules_version = '2';
+
+// =============================================================================
+// Modelo de Dados Assumido (Assumed Data Model) — App "Próxima Página"
+// =============================================================================
+//
+// Subcoleção única utilizada pelo aplicativo:
+//   users/{userId}/bookshelf/{entryId}
+//
+// Campos obrigatórios na criação (BookshelfEntry.toCreateMap):
+//   - workKey: string (0 a 200 caracteres; pode ser "" se a API não retornar chave) [imutável]
+//   - title: string não vazia (1 a 500 caracteres) [imutável]
+//   - authors: list de strings (até 50 autores; tamanho combinado <= 5000 chars) [imutável]
+//   - note: string não vazia (1 a 500 caracteres) [editável]
+//   - status: string ("to_read" ou "read") [editável]
+//   - firstPublishYear: int (-5000 a 3000) ou null [imutável]
+//   - coverId: int (>= 0) ou null [imutável]
+//   - createdAt: timestamp do servidor (FieldValue.serverTimestamp) [imutável]
+//   - updatedAt: timestamp do servidor (FieldValue.serverTimestamp) [atualizado no servidor]
+//
+// Campos permitidos na atualização (BookshelfEntry.buildUpdateMap):
+//   - note, status e updatedAt (nenhum outro campo pode ser alterado ou adicionado)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Funções Auxiliares (Helpers)
+    // =========================================================================
+
+    // Verifica se o usuário está autenticado no Firebase Auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Garante que apenas o dono da estante ({userId} == UID autenticado) tenha acesso.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verifica se o documento contém todos os campos obrigatórios do modelo.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Impede poluição de esquema (campos extras não previstos no modelo).
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Garante que campos imutáveis não sejam alterados em atualizações.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Valida strings não vazias (sem contar apenas espaços) com limite máximo de tamanho.
+    function isValidNonEmptyString(value, maxLen) {
+      return value is string &&
+        value.trim().size() > 0 &&
+        value.size() <= maxLen;
+    }
+
+    // Valida a lista de autores: garante lista limitada de strings.
+    // Observação: se houver algum item que não seja string, join(',') falha e nega a escrita.
+    function isValidStringList(items, maxItems, maxTotalLength) {
+      return items is list &&
+        items.size() <= maxItems &&
+        (items.size() == 0 || items.join(',').size() <= maxTotalLength);
+    }
+
+    // Valida inteiros opcionais que podem ser salvos explicitamente como null.
+    function isValidNullableInt(value, minVal, maxVal) {
+      return value == null ||
+        (value is int && value >= minVal && value <= maxVal);
+    }
+
+    // =========================================================================
+    // Validador de Domínio (usado tanto em create quanto em update)
+    // =========================================================================
+
+    // Valida o documento completo resultante após criação ou atualização.
+    function isValidBookshelfEntry(data) {
+      let allowedFields = [
+        'workKey',
+        'title',
+        'authors',
+        'note',
+        'status',
+        'firstPublishYear',
+        'coverId',
+        'createdAt',
+        'updatedAt'
+      ];
+
+      return hasRequiredFields(data, allowedFields) &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        data.workKey is string &&
+        data.workKey.size() <= 200 &&
+        isValidNonEmptyString(data.title, 500) &&
+        isValidStringList(data.authors, 50, 5000) &&
+        isValidNonEmptyString(data.note, 500) &&
+        data.status is string &&
+        data.status in ['to_read', 'read'] &&
+        isValidNullableInt(data.firstPublishYear, -5000, 3000) &&
+        isValidNullableInt(data.coverId, 0, 1000000000000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Regras da Subcoleção da Estante Pessoal
+    // =========================================================================
+
+    match /users/{userId}/bookshelf/{entryId} {
+      // Leitura (get e list, incluindo orderBy('updatedAt', descending: true)):
+      // apenas o próprio usuário autenticado pode consultar sua estante.
+      allow read: if isOwner(userId);
+
+      // Criação: exige autoria, esquema completo válido e timestamps definidos pelo servidor.
+      allow create: if isOwner(userId) &&
+        isValidBookshelfEntry(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+
+      // Atualização: exige autoria, mantém documento final válido (evita Update Bypass),
+      // restringe alteração apenas a note/status/updatedAt, protege campos imutáveis
+      // e exige updatedAt gerado pelo servidor.
+      allow update: if isOwner(userId) &&
+        isValidBookshelfEntry(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['note', 'status', 'updatedAt']) &&
+        areImmutableFieldsUnchanged([
+          'workKey',
+          'title',
+          'authors',
+          'firstPublishYear',
+          'coverId',
+          'createdAt'
+        ]) &&
+        request.resource.data.updatedAt == request.time;
+
+      // Exclusão: apenas o dono pode remover livros da própria estante.
+      allow delete: if isOwner(userId);
+    }
+
+    // =========================================================================
+    // Negação Padrão Explícita (Default Deny)
+    // =========================================================================
+
+    // Bloqueia leitura e escrita em qualquer outro documento ou subcoleção do banco.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
